@@ -184,7 +184,7 @@ class NixlStorageAgent:
         Args:
             device: Device type of the L1 memory buffer (e.g. "cpu", "cuda").
             backend: Nixl storage backend to use. One of: GDS, GDS_MT, POSIX,
-                HF3FS (file-based) or OBJ, AZURE_BLOB (object-based).
+                HF3FS (file-based) or OBJ, AZURE_BLOB, DAOS (object-based).
             backend_params: Backend-specific parameters. File-based backends
                 require "file_path" and "use_direct_io" keys.
             pool_size: Number of storage descriptor slots to pre-allocate.
@@ -229,7 +229,7 @@ class NixlStorageAgent:
                 use_direct_io=str(self.backend_params["use_direct_io"]).lower()
                 == "true",
             )
-        elif self.backend in ["OBJ", "AZURE_BLOB"]:
+        elif self.backend in ["OBJ", "AZURE_BLOB", "DAOS"]:
             self.pool = NixlObjPool(num_total_objs=self.pool_size)
             self.init_storage_handlers_object(
                 page_size=l1_memory_desc.align_bytes,
@@ -1025,6 +1025,7 @@ _VALID_NIXL_BACKENDS = (
     "OBJ",
     "AZURE_BLOB",
     "IBM_SCALE",
+    "DAOS",
 )
 _FILE_BACKENDS = ("GDS", "GDS_MT", "POSIX", "HF3FS", "IBM_SCALE")
 

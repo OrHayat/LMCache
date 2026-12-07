@@ -34,7 +34,7 @@ initialization.
 **Required fields:**
 
 - ``backend``: Storage backend -- one of ``POSIX``, ``GDS``, ``GDS_MT``,
-  ``HF3FS``, ``OBJ``, ``AZURE_BLOB``.
+  ``HF3FS``, ``OBJ``, ``AZURE_BLOB``, ``DAOS``.
 - ``pool_size``: Number of storage descriptors to pre-allocate (must be > 0).
 
 **Backend-specific parameters (``backend_params``):**
@@ -44,7 +44,9 @@ File-based backends (``GDS``, ``GDS_MT``, ``POSIX``, ``HF3FS``) require:
 - ``file_path``: Directory path for storing L2 data.
 - ``use_direct_io``: ``"true"`` or ``"false"`` -- whether to use direct I/O.
 
-The ``OBJ`` and ``AZURE_BLOB`` backends (object stores) do not require ``file_path``.
+The ``OBJ``, ``AZURE_BLOB`` and ``DAOS`` backends do not require ``file_path``.
+``DAOS`` takes ``pool`` and ``container`` and stores each slot as a file in the
+container root through libdfs.
 
 **Backend descriptions:**
 
@@ -67,6 +69,10 @@ The ``OBJ`` and ``AZURE_BLOB`` backends (object stores) do not require ``file_pa
      - Object store backend.  No local file path required.
    * - ``AZURE_BLOB``
      - Object store backend for Azure Blob Storage.  No local file path required.
+   * - ``DAOS``
+     - DAOS through libdfs, one file per slot.  No mount required.  Each slot
+       holds one L1 page, so set ``--l1-align-bytes`` (for example ``1048576``)
+       so that ``pool_size`` slots cover the L2 capacity you want.
 
 .. note::
 
@@ -96,6 +102,9 @@ The ``OBJ`` and ``AZURE_BLOB`` backends (object stores) do not require ``file_pa
 
     # AZURE_BLOB backend
     --l2-adapter '{"type": "nixl_store", "backend": "AZURE_BLOB", "backend_params": {"account_url": "https://<account_name>.blob.core.windows.net", "container_name": "<container_name>"}, "pool_size": 32}'
+
+    # DAOS backend (1 MiB pages, 8 GiB of L2)
+    --l1-align-bytes 1048576 --l2-adapter '{"type": "nixl_store", "backend": "DAOS", "backend_params": {"pool": "<pool>", "container": "<container>"}, "pool_size": 8192}'
 
 Dynamic (persist / recover) — ``nixl_store_dynamic``
 ----------------------------------------------------
