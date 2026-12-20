@@ -116,6 +116,14 @@ def l1_mgr_synchronized(func):
     return wrapper
 
 
+def _object_size_bytes(layout_desc: MemoryLayoutDesc) -> int:
+    """Payload bytes of one object with ``layout_desc``, before alignment."""
+    return sum(
+        shape.numel() * dtype.itemsize
+        for shape, dtype in zip(layout_desc.shapes, layout_desc.dtypes, strict=True)
+    )
+
+
 def _l1_usage_ratio_or_zero(target: "BaseL1Manager | None") -> float:
     """Return ``target.get_memory_usage()`` as a 0.0-1.0 ratio.
 
@@ -233,6 +241,9 @@ class BaseL1Manager(L1ManagerInterface):
         self._read_ttl_seconds = config.read_ttl_seconds
 
         self._registered_listeners: list[L1ManagerListener] = []
+        # Called with the bytes a failed reserve_write needed, outside
+        # ``_lock``, so it can delete keys before the one retry.
+        self._memory_pressure_handler: Callable[[int], None] | None = None
 
         self._event_bus = get_event_bus()
 
@@ -286,6 +297,20 @@ class BaseL1Manager(L1ManagerInterface):
         Note:
             Tags are fixed at construction.
         """
+
+    def set_memory_pressure_handler(
+        self, handler: Callable[[int], None] | None
+    ) -> None:
+        """Set what :meth:`reserve_write` runs when an allocation fails.
+
+        The handler gets the number of bytes the failed keys needed and may
+        delete keys to free them; it runs without this manager's lock held.
+        :meth:`reserve_write` then retries those keys once.
+
+        Args:
+            handler: The callable, or ``None`` to fail at once (the default).
+        """
+        self._memory_pressure_handler = handler
 
     def register_listener(self, listener: L1ManagerListener) -> None:
         """Register a listener for L1Manager events.
@@ -483,7 +508,6 @@ class BaseL1Manager(L1ManagerInterface):
 
         return ret
 
-    @l1_mgr_synchronized
     def reserve_write(
         self,
         keys: list[ObjectKey],
@@ -525,7 +549,44 @@ class BaseL1Manager(L1ManagerInterface):
             A staging object is invisible to readers and to other tags until
             it is admitted. Different tags may stage the same key at the same
             time.
+
+            When memory runs out and a memory pressure handler is set (see
+            :meth:`set_memory_pressure_handler`), the handler runs first and
+            the failed keys are retried once; ``OUT_OF_MEMORY`` is returned
+            only if that retry fails too.
         """
+        ret = self._reserve_write_locked(
+            keys, is_temporary, layout_desc, tag, allow_resident=allow_resident
+        )
+        handler = self._memory_pressure_handler
+        if handler is None:
+            return ret
+        oom = [i for i, key in enumerate(keys) if ret[key][0] == L1Error.OUT_OF_MEMORY]
+        if not oom:
+            return ret
+        handler(len(oom) * _object_size_bytes(layout_desc))
+        ret.update(
+            self._reserve_write_locked(
+                [keys[i] for i in oom],
+                [is_temporary[i] for i in oom],
+                layout_desc,
+                tag,
+                allow_resident=allow_resident,
+            )
+        )
+        return ret
+
+    @l1_mgr_synchronized
+    def _reserve_write_locked(
+        self,
+        keys: list[ObjectKey],
+        is_temporary: list[bool],
+        layout_desc: MemoryLayoutDesc,
+        tag: str,
+        *,
+        allow_resident: bool,
+    ) -> dict[ObjectKey, L1OperationResult]:
+        """One reservation attempt for :meth:`reserve_write`, under the lock."""
         if len(keys) != len(is_temporary):
             raise ValueError(
                 f"L1Manager.reserve_write: {len(keys)} keys but "

@@ -2,6 +2,7 @@
 """Shadow L1 manager: indexes borrowed objects whose bytes another party owns."""
 
 # Standard
+from collections.abc import Callable
 from typing import cast
 import threading
 
@@ -102,6 +103,11 @@ class ShadowL1Manager(BaseL1Manager):
     def register_listener(self, listener: L1ManagerListener) -> None:
         """Ignore ``listener``: views are nothing to store and nothing to
         evict, so the controllers of a shadow hear no key event."""
+
+    def set_memory_pressure_handler(
+        self, handler: Callable[[int], None] | None
+    ) -> None:
+        """Ignore ``handler``: a shadow never runs out of memory."""
 
     def reserve_read(
         self, keys: list[ObjectKey], read_locks: int = 1

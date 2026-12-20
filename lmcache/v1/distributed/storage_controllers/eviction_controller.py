@@ -22,6 +22,7 @@ from lmcache.v1.distributed.internal_api import (
     EvictionDestination,
     L1ManagerInterface,
 )
+from lmcache.v1.distributed.l1_manager.base import BaseL1Manager
 from lmcache.v1.distributed.l2_adapters.base import L2AdapterInterface
 from lmcache.v1.distributed.storage_controller import StorageControllerInterface
 from lmcache.v1.mp_observability.event import Event, EventType
@@ -109,6 +110,12 @@ class L1EvictionController(EvictionController):
         self._l1_manager.register_listener(self._listener)
         self._event_bus = get_event_bus()
         self._last_extra_log = time.monotonic()
+        # The background loop runs once a second; an allocation that fails in
+        # between makes room here instead of failing (a load from L2 that
+        # fails turns into a recompute).
+        self._evict_lock = threading.Lock()
+        if isinstance(l1_manager, BaseL1Manager):
+            l1_manager.set_memory_pressure_handler(self._evict_for_allocation)
 
     def report_status(self) -> dict:
         return {
@@ -159,6 +166,25 @@ class L1EvictionController(EvictionController):
             pct,
         )
 
+    def _evict_for_allocation(self, nbytes: int) -> None:
+        """Evict unlocked keys worth about ``nbytes``, chosen by the policy."""
+        used_bytes, _ = self._l1_manager.get_memory_usage()
+        if used_bytes <= 0:
+            return
+        ratio = min(1.0, nbytes / used_bytes)
+        with self._evict_lock:
+            actions = self._eviction_policy.get_eviction_actions(
+                ratio,
+                key_eligible_filter=self._l1_manager.is_key_evictable,
+            )
+            for action in actions:
+                self._execute_eviction_action(action)
+        logger.debug(
+            "L1 allocation of %d bytes failed; evicted %d keys to make room.",
+            nbytes,
+            sum(len(action.keys) for action in actions),
+        )
+
     def _eviction_loop(self) -> None:
         watermark = self._eviction_config.trigger_watermark
         eviction_ratio = self._eviction_config.eviction_ratio
@@ -182,12 +208,13 @@ class L1EvictionController(EvictionController):
                 usage,
                 watermark,
             )
-            actions = self._eviction_policy.get_eviction_actions(
-                eviction_ratio,
-                key_eligible_filter=self._l1_manager.is_key_evictable,
-            )
-            for action in actions:
-                self._execute_eviction_action(action)
+            with self._evict_lock:
+                actions = self._eviction_policy.get_eviction_actions(
+                    eviction_ratio,
+                    key_eligible_filter=self._l1_manager.is_key_evictable,
+                )
+                for action in actions:
+                    self._execute_eviction_action(action)
             self._publish_triggered(usage, watermark)
 
     def _execute_eviction_action(self, action: EvictionAction) -> None:
