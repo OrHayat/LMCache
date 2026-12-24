@@ -1686,3 +1686,24 @@ def test_close_keeps_gpu_staging_of_a_running_read() -> None:
     with patch.object(mod, "_GPU_READ_CLOSE_WAIT_S", 0.0):
         adapter.close()
     agent.nixl_agent.deregister_memory.assert_not_called()
+
+
+def test_a_gpu_read_past_its_deadline_is_canceled_once_and_ends_with_nixl() -> None:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import nixl_store_l2_adapter as mod
+
+    agent = MagicMock()
+    agent.transfer.return_value = "PROC"
+    agent.check_xfer_state.return_value = "PROC"
+    outcomes: list[bool] = []
+    read = mod._NixlGpuRead(agent, "handle", outcomes.append)
+    read.start()
+    with patch.object(mod, "_GPU_READ_DEADLINE_S", 0.0):
+        assert not read.is_finished()
+        assert not read.is_finished(), "a cancel request does not end the read"
+    agent.cancel_xfer_handle.assert_called_once_with("handle")
+    agent.release_xfer_handle.assert_not_called()
+    agent.check_xfer_state.return_value = "ERR"
+    assert read.is_finished() and not read.succeeded()
+    assert outcomes == [False]
+    agent.release_xfer_handle.assert_called_once_with("handle")

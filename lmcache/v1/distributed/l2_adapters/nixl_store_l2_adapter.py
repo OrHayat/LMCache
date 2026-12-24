@@ -517,9 +517,10 @@ def get_named_nixl_store(name: str) -> "NixlStoreL2Adapter | None":
     return None if store is None or store.closed else store
 
 
-# A GPU read still running after this long is logged. It is not failed: NIXL
-# could still write into staging that a failed read lets the caller reuse.
-_SLOW_GPU_READ_S = 30.0
+# A GPU read still running after this long is asked to cancel, once. It ends
+# only when NIXL reports it done or failed: until then the transfer owns the
+# staging, and a backend that cannot cancel runs it to completion.
+_GPU_READ_DEADLINE_S = 30.0
 # How long close() waits for running GPU reads.
 _GPU_READ_CLOSE_WAIT_S = 10.0
 
@@ -539,7 +540,7 @@ class _NixlGpuRead:
         self._on_finished = on_finished
         self._state: str | None = None
         self._posted_at = time.monotonic()
-        self._warned_slow = False
+        self._cancel_requested = False
 
     def start(self) -> None:
         """Post the transfer; a transfer refused at once counts as finished."""
@@ -557,14 +558,27 @@ class _NixlGpuRead:
                 logger.exception("A NIXL storage -> GPU read failed")
                 state = "ERR"
             self._settle(state)
-            if self._state is None and not self._warned_slow:
+            if self._state is None and not self._cancel_requested:
                 elapsed = time.monotonic() - self._posted_at
-                if elapsed > _SLOW_GPU_READ_S:
-                    self._warned_slow = True
-                    logger.warning(
-                        "A NIXL storage -> GPU read has run for %.0f s", elapsed
-                    )
+                if elapsed > _GPU_READ_DEADLINE_S:
+                    self._request_cancel(elapsed)
         return self._state is not None
+
+    def _request_cancel(self, elapsed: float) -> None:
+        """Ask NIXL to cancel the read; it still ends only with a final state."""
+        self._cancel_requested = True
+        cancel = getattr(self._agent, "cancel_xfer_handle", None)
+        logger.warning(
+            "A NIXL storage -> GPU read has run for %.0f s; %s",
+            elapsed,
+            "asking NIXL to cancel it" if cancel else "this NIXL cannot cancel it",
+        )
+        if cancel is None:
+            return
+        try:
+            cancel(self._handle)
+        except Exception:
+            logger.exception("Cannot ask NIXL to cancel a storage -> GPU read")
 
     def succeeded(self) -> bool:
         return self._state == "DONE"
