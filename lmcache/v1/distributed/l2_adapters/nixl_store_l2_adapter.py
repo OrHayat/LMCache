@@ -5,7 +5,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, cast
 import asyncio
 import os
 import threading
@@ -21,12 +21,6 @@ from nixl._api import (
     nixlBind,
 )
 import torch
-
-try:
-    # Third Party
-    from nixl._api import nixl_thread_sync_t as NixlThreadSync
-except ImportError:  # a NIXL without per-agent thread sync modes
-    NixlThreadSync = None
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -172,6 +166,31 @@ class NixlObjPool:
             return (usage, usage)
 
 
+class _LockedNixlAgent:
+    """Calls a NIXL agent under one lock.
+
+    With no listen thread NIXL locks nothing, and GPU reads call the agent
+    from the NIC DMA threads beside the event loop. NIXL's own STRICT mode
+    does not do: the DAOS plugin takes a per-request absl lock under it, and
+    absl's deadlock detection aborts the process.
+    """
+
+    def __init__(self, agent: NixlAgent) -> None:
+        self._agent = agent
+        self._lock = threading.RLock()
+
+    def __getattr__(self, name: str):
+        attr = getattr(self._agent, name)
+        if not callable(attr):
+            return attr
+
+        def locked(*args, **kwargs):
+            with self._lock:
+                return attr(*args, **kwargs)
+
+        return locked
+
+
 class NixlStorageAgent:
     agent_name: str
     nixl_agent: NixlAgent
@@ -199,7 +218,7 @@ class NixlStorageAgent:
             pool_size: Number of storage descriptor slots to pre-allocate.
             l1_memory_desc: Descriptor of the L1 memory buffer to register with Nixl
                 for data transfers.
-            thread_safe: Make NIXL lock the agent, for callers on several
+            thread_safe: Call the agent under a lock, for callers on several
                 threads.
         """
         self.backend = backend
@@ -213,20 +232,10 @@ class NixlStorageAgent:
         self.storage_paths: list[str] = []
 
         self.agent_name = "NixlAgent_" + str(uuid.uuid4())
-        if thread_safe:
-            # With no listen thread NIXL takes no lock of its own; GPU reads
-            # call this agent from the NIC DMA threads beside the event loop.
-            if NixlThreadSync is None:
-                raise ValueError(
-                    "nixl_store_gpu_read needs a NIXL whose agent config takes "
-                    "sync_mode"
-                )
-            nixl_conf = NixlAgentConfig(
-                backends=[], sync_mode=NixlThreadSync.NIXL_THREAD_SYNC_STRICT
-            )
-        else:
-            nixl_conf = NixlAgentConfig(backends=[])
+        nixl_conf = NixlAgentConfig(backends=[])
         self.nixl_agent = NixlAgent(self.agent_name, nixl_conf)
+        if thread_safe:
+            self.nixl_agent = cast(NixlAgent, _LockedNixlAgent(self.nixl_agent))
         self.nixl_agent.create_backend(backend, backend_params)
 
         self.init_mem_handlers(
