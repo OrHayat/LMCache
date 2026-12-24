@@ -9,7 +9,7 @@ sees its reads finish. See docs/design/v1/distributed/l2_adapters/.
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Callable, Sequence, cast
+from typing import Callable, Protocol, Sequence, cast
 import threading
 import time
 
@@ -19,7 +19,10 @@ import torch
 # First Party
 from lmcache import torch_dev
 from lmcache.v1.common.logging import init_logger
-from lmcache.v1.distributed.transfer_channel import get_transfer_channel_context
+from lmcache.v1.distributed.transfer_channel import (
+    TransferChannelContext,
+    get_transfer_channel_context,
+)
 from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj, PendingRead
 from lmcache.v1.multiprocess.object_group_transfer.api import (
     BulkyTransfer,
@@ -46,6 +49,66 @@ _POLL_MAX_S = 200e-6
 # Staging that a closed context could not release: a read or kernel may still
 # use it, so it is never freed.
 _UNRELEASED_STAGING: list[SlotStaging] = []
+
+# Staging alignment when there is no transfer channel to ask.
+_DEFAULT_STAGING_ALIGN = 4096
+
+
+class StagingListener(Protocol):
+    """A reader that is not the transfer channel, e.g. a storage adapter that
+    reads its bytes into GPU staging itself, so it registers the staging with
+    its own transport."""
+
+    def on_staging_registered(self, region_id: int, buffer: torch.Tensor) -> None:
+        """A context registered staging buffer under region_id."""
+        ...
+
+    def on_staging_deregistered(self, region_id: int) -> None:
+        """No read of region_id is running any more; it is being freed."""
+        ...
+
+
+_staging_lock = threading.Lock()
+_staging_listeners: list[StagingListener] = []
+_staging_regions: dict[int, torch.Tensor] = {}
+# Region ids handed out when there is no transfer channel; negative, so they
+# never collide with the channel's.
+_next_local_region_id = -1
+
+
+def add_staging_listener(listener: StagingListener) -> None:
+    """Tell listener of every staging region, registered now or later."""
+    with _staging_lock:
+        _staging_listeners.append(listener)
+        regions = list(_staging_regions.items())
+    for region_id, buffer in regions:
+        listener.on_staging_registered(region_id, buffer)
+
+
+def remove_staging_listener(listener: StagingListener) -> None:
+    """Stop telling listener of staging regions."""
+    with _staging_lock:
+        if listener in _staging_listeners:
+            _staging_listeners.remove(listener)
+
+
+def _announce_staging(region_id: int, buffer: torch.Tensor) -> None:
+    with _staging_lock:
+        _staging_regions[region_id] = buffer
+        listeners = list(_staging_listeners)
+    for listener in listeners:
+        listener.on_staging_registered(region_id, buffer)
+
+
+def _withdraw_staging(region_id: int) -> None:
+    with _staging_lock:
+        _staging_regions.pop(region_id, None)
+        listeners = list(_staging_listeners)
+    for listener in listeners:
+        try:
+            listener.on_staging_deregistered(region_id)
+        except Exception:
+            logger.exception("A staging listener failed to deregister")
 
 
 class NicDmaEngine(DMAEngine):
@@ -244,14 +307,30 @@ class NicDmaContext(DMAContext):
         self._half_slots = max(
             cache_context.max_batch_size, NIC_STAGING_BYTES // chunk_bytes // 2
         )
-        self._transfer_channel = get_transfer_channel_context()
-        self._slots = cache_context.allocate_dma_staging(
-            2 * self._half_slots, self._transfer_channel.align_bytes
+        # A server whose shadow serves only storage readers runs no P2P
+        # transfer channel; those readers register the staging themselves.
+        self._transfer_channel: TransferChannelContext | None
+        try:
+            self._transfer_channel = get_transfer_channel_context()
+        except RuntimeError:
+            self._transfer_channel = None
+        align = (
+            self._transfer_channel.align_bytes
+            if self._transfer_channel is not None
+            else _DEFAULT_STAGING_ALIGN
         )
+        self._slots = cache_context.allocate_dma_staging(2 * self._half_slots, align)
         buffer = self._slots.buffer
-        self._region_id = self._transfer_channel.register_memory_region(
-            buffer.data_ptr(), buffer.numel(), buffer.device.index
-        )
+        if self._transfer_channel is not None:
+            self._region_id = self._transfer_channel.register_memory_region(
+                buffer.data_ptr(), buffer.numel(), buffer.device.index
+            )
+        else:
+            global _next_local_region_id
+            with _staging_lock:
+                self._region_id = _next_local_region_id
+                _next_local_region_id -= 1
+        _announce_staging(self._region_id, buffer)
         self._slot_stride = _slot_start(self._slots, 1) - _slot_start(self._slots, 0)
         self._kept: list[_KeptStep] = []
         # Block ids last kept and their copy, shared by one staging's batches.
@@ -407,7 +486,13 @@ class NicDmaContext(DMAContext):
                     partial(self._release_after_close, waves),
                 )
             return
-        self._transfer_channel.deregister_memory_region(self._region_id)
+        self._release_staging()
+
+    def _release_staging(self) -> None:
+        """Deregister the staging from every reader once no read uses it."""
+        _withdraw_staging(self._region_id)
+        if self._transfer_channel is not None:
+            self._transfer_channel.deregister_memory_region(self._region_id)
 
     def _release_after_close(self, waves: list[_Wave]) -> None:
         """Deregister and free the staging once the reads close left
@@ -419,7 +504,7 @@ class NicDmaContext(DMAContext):
             logger.exception("Cannot tell whether the peer reads stopped")
             return
         if stopped:
-            self._transfer_channel.deregister_memory_region(self._region_id)
+            self._release_staging()
             _UNRELEASED_STAGING.remove(self._slots)
 
     def _start_waves(self) -> None:
