@@ -1744,60 +1744,83 @@ class LMCacheDrivenTransferModule(
                     started_at=st,
                 )
                 entry.add_pending_retrieve(completion)
+                finish = completion.finish
+                if promote and handler_outcome is DMAFlushResult.OK:
+                    promote_keys = [k for k, _ in promote]
+                    layouts = {
+                        group: get_layout_desc(cache_context, chunk_size, group)
+                        for group in {k.object_group_id for k in promote_keys}
+                    }
+
+                    def finish(outcome: DMAFlushResult) -> None:
+                        completion.finish(outcome)
+                        # Only once the storage reads landed, off their path.
+                        if outcome == DMAFlushResult.OK:
+                            self._promote_to_l1(promote_keys, layouts)
+
                 # finish runs once, when the last context reports: now, or
                 # after this handler returned.
                 try:
-                    dma_contexts.flush(handler_outcome, completion.finish)
+                    dma_contexts.flush(handler_outcome, finish)
                 except Exception:
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
                     completion.finish(DMAFlushResult.FAILED)
-                if promote and handler_outcome is DMAFlushResult.OK:
-                    self._promote_to_l1(promote)
         if not completion.response.query() and dma_contexts.requests_may_overlap():
             completion.response.allow_overlap()
         return completion.response
 
-    def _promote_to_l1(self, objs: list[tuple[ObjectKey, BorrowedMemoryObj]]) -> None:
+    def _promote_to_l1(
+        self, keys: list[ObjectKey], layouts: dict[int, MemoryLayoutDesc]
+    ) -> None:
         """Load objects read straight from storage into a DRAM L1 too.
 
         A no-lock prefetch skips adapters tied to a shadow L1, so the store
         adapter loads them into its DRAM L1 off the retrieve's path; the next
-        hit is served from DRAM. Finished prefetches are dropped here; at
-        most ``_MAX_PROMOTIONS`` stay tracked.
+        hit is served from DRAM. One prefetch per object group, since a
+        prefetch's rows hold equally many keys. Finished prefetches are
+        dropped here; at most ``_MAX_PROMOTIONS`` stay tracked. Runs on the
+        DMA engine's thread: it logs errors and never raises.
+
+        Args:
+            keys: The keys read from storage.
+            layouts: Each of their object groups' layout.
         """
-        # Keyed by group and layout fields: a MemoryLayoutDesc is not hashable.
-        groups: dict[tuple[int, tuple, object], list[ObjectKey]] = {}
-        for key, obj in objs:
-            group_key = (key.object_group_id, tuple(obj.meta.shape), obj.meta.dtype)
-            groups.setdefault(group_key, []).append(key)
+        by_group: dict[int, list[ObjectKey]] = {}
+        for key in keys:
+            by_group.setdefault(key.object_group_id, []).append(key)
         sm = self._ctx.storage_manager
-        try:
-            handle = sm.submit_prefetch_task(
-                PrefetchTaskSpec(
-                    key_groups=[
-                        GroupedObjectKeys(
-                            keys, group, MemoryLayoutDesc([torch.Size(shape)], [dtype])
+        handles: list[PrefetchHandle] = []
+        for group, group_keys in by_group.items():
+            try:
+                handles.append(
+                    sm.submit_prefetch_task(
+                        PrefetchTaskSpec(
+                            key_groups=[
+                                GroupedObjectKeys(group_keys, group, layouts[group])
+                            ],
+                            fetching_policy="full",
+                            lock_mode=PrefetchLockMode.NO_LOCK,
                         )
-                        for (group, shape, dtype), keys in groups.items()
-                    ],
-                    fetching_policy="full",
-                    lock_mode=PrefetchLockMode.NO_LOCK,
+                    )
                 )
-            )
-        except Exception:
-            logger.exception("Cannot queue the DRAM L1 load of storage reads")
+            except Exception:
+                logger.exception("Cannot queue the DRAM L1 load of storage reads")
+        if not handles:
             return
-        with self._promotions_lock:
-            self._promotions.append(handle)
-            pending: deque[PrefetchHandle] = deque()
-            while self._promotions:
-                h = self._promotions.popleft()
-                if sm.query_prefetch_status(h) is None:
-                    pending.append(h)
-            while len(pending) > _MAX_PROMOTIONS:
-                sm.abandon_prefetch_task(pending.popleft())
-            self._promotions = pending
+        try:
+            with self._promotions_lock:
+                self._promotions.extend(handles)
+                pending: deque[PrefetchHandle] = deque()
+                while self._promotions:
+                    h = self._promotions.popleft()
+                    if sm.query_prefetch_status(h) is None:
+                        pending.append(h)
+                while len(pending) > _MAX_PROMOTIONS:
+                    sm.abandon_prefetch_task(pending.popleft())
+                self._promotions = pending
+        except Exception:
+            logger.exception("Cannot track the DRAM L1 loads of storage reads")
 
     def _publish_token_bindings(
         self,
