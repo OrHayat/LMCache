@@ -68,6 +68,8 @@ class StagingListener(Protocol):
         ...
 
 
+# Held across the listener callbacks too, so a listener added while a region
+# is registered sees it exactly once.
 _staging_lock = threading.Lock()
 _staging_listeners: list[StagingListener] = []
 _staging_regions: dict[int, torch.Tensor] = {}
@@ -77,12 +79,26 @@ _next_local_region_id = -1
 
 
 def add_staging_listener(listener: StagingListener) -> None:
-    """Tell listener of every staging region, registered now or later."""
+    """Tell listener of every staging region, registered now or later.
+
+    Raises:
+        Exception: The listener refused a region. It is not added, and the
+            regions it accepted are withdrawn from it.
+    """
     with _staging_lock:
+        accepted: list[int] = []
+        try:
+            for region_id, buffer in _staging_regions.items():
+                listener.on_staging_registered(region_id, buffer)
+                accepted.append(region_id)
+        except Exception:
+            for region_id in accepted:
+                try:
+                    listener.on_staging_deregistered(region_id)
+                except Exception:
+                    logger.exception("A staging listener failed to deregister")
+            raise
         _staging_listeners.append(listener)
-        regions = list(_staging_regions.items())
-    for region_id, buffer in regions:
-        listener.on_staging_registered(region_id, buffer)
 
 
 def remove_staging_listener(listener: StagingListener) -> None:
@@ -93,22 +109,36 @@ def remove_staging_listener(listener: StagingListener) -> None:
 
 
 def _announce_staging(region_id: int, buffer: torch.Tensor) -> None:
+    """Tell every listener of a new region; one that refuses it is dropped
+    and withdrawn from its other regions."""
     with _staging_lock:
         _staging_regions[region_id] = buffer
-        listeners = list(_staging_listeners)
-    for listener in listeners:
-        listener.on_staging_registered(region_id, buffer)
+        for listener in list(_staging_listeners):
+            try:
+                listener.on_staging_registered(region_id, buffer)
+            except Exception:
+                logger.exception(
+                    "A staging listener refused region %d; it gets no staging",
+                    region_id,
+                )
+                _staging_listeners.remove(listener)
+                for other in _staging_regions:
+                    if other == region_id:
+                        continue
+                    try:
+                        listener.on_staging_deregistered(other)
+                    except Exception:
+                        logger.exception("A staging listener failed to deregister")
 
 
 def _withdraw_staging(region_id: int) -> None:
     with _staging_lock:
         _staging_regions.pop(region_id, None)
-        listeners = list(_staging_listeners)
-    for listener in listeners:
-        try:
-            listener.on_staging_deregistered(region_id)
-        except Exception:
-            logger.exception("A staging listener failed to deregister")
+        for listener in _staging_listeners:
+            try:
+                listener.on_staging_deregistered(region_id)
+            except Exception:
+                logger.exception("A staging listener failed to deregister")
 
 
 class NicDmaEngine(DMAEngine):

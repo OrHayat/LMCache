@@ -619,3 +619,47 @@ def test_close_keeps_the_slots_of_a_read_that_never_stops(nic) -> None:
     read.finish(False)
     wait_until(lambda: bool(nic.transport.deregistered))
     assert nic.transport.regions == {}
+
+
+class _Listener:
+    """A storage reader that registers staging regions, refusing some."""
+
+    def __init__(self, refuse: set[int] = frozenset()) -> None:
+        self.refuse = set(refuse)
+        self.regions: set[int] = set()
+
+    def on_staging_registered(self, region_id: int, buffer: torch.Tensor) -> None:
+        if region_id in self.refuse:
+            raise RuntimeError("refused")
+        self.regions.add(region_id)
+
+    def on_staging_deregistered(self, region_id: int) -> None:
+        self.regions.discard(region_id)
+
+
+@pytest.fixture
+def staging_state(monkeypatch) -> dict[int, torch.Tensor]:
+    regions = {-1: torch.empty(8), -2: torch.empty(8)}
+    monkeypatch.setattr(nic_dma, "_staging_regions", dict(regions))
+    monkeypatch.setattr(nic_dma, "_staging_listeners", [])
+    return regions
+
+
+def test_a_listener_refusing_a_region_is_not_added_and_keeps_none(
+    staging_state,
+) -> None:
+    listener = _Listener(refuse={-2})
+    with pytest.raises(RuntimeError):
+        nic_dma.add_staging_listener(listener)
+    assert listener.regions == set()
+    assert listener not in nic_dma._staging_listeners
+
+
+def test_a_listener_refusing_a_new_region_is_dropped_from_all(staging_state) -> None:
+    listener, other = _Listener(refuse={-3}), _Listener()
+    nic_dma.add_staging_listener(listener)
+    nic_dma.add_staging_listener(other)
+    nic_dma._announce_staging(-3, torch.empty(8))
+    assert listener.regions == set()
+    assert nic_dma._staging_listeners == [other]
+    assert other.regions == {-1, -2, -3}
