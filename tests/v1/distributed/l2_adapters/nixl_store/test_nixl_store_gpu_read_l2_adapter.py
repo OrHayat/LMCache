@@ -42,6 +42,13 @@ class _FakeStore:
         self.objects: dict[ObjectKey, tuple[int, int]] = {}
         self.pins: dict[ObjectKey, int] = {}
         self.reads: list[tuple[int, list[tuple[ObjectKey, int, int]]]] = []
+        self.closed = False
+        self.gpu_read_error: str | None = None
+        self.in_flight = 0
+        self.gpu_reads_ok = self.gpu_reads_failed = self.gpu_read_bytes = 0
+
+    def gpu_reads_in_flight(self) -> int:
+        return self.in_flight
 
     def pin_for_gpu_read(self, keys):
         found = []
@@ -134,11 +141,91 @@ def test_read_many_reads_the_bound_keys_at_their_offsets(store_and_adapter):
         obj.release()
 
 
-def test_close_refuses_while_a_view_holds_a_lease(store_and_adapter):
-    _, adapter = store_and_adapter
-    _lookup(adapter, [_key(1)])
+def _bind(adapter, key):
+    _lookup(adapter, [key])
     obj = _placeholder()
-    adapter.submit_load_task([_key(1)], [obj])
-    with pytest.raises(RuntimeError):
+    assert adapter.query_load_result(adapter.submit_load_task([key], [obj])).test(0)
+    return obj
+
+
+def test_close_ends_live_leases_and_returns_their_pins(store_and_adapter):
+    store, adapter = store_and_adapter
+    obj = _bind(adapter, _key(1))
+    with patch(
+        "lmcache.v1.multiprocess.object_group_transfer.nic_dma.remove_staging_listener"
+    ):
         adapter.close()
+    assert store.pins[_key(1)] == 0
+    assert not obj.is_valid()
     obj.release()
+    assert store.pins[_key(1)] == 0, "an ended lease returns no second pin"
+
+
+def test_close_refuses_while_a_gpu_read_runs(store_and_adapter):
+    store, adapter = store_and_adapter
+    obj = _bind(adapter, _key(1))
+    store.in_flight = 1
+    with patch.object(gpu_read_mod, "_CLOSE_WAIT_S", 0.0), pytest.raises(RuntimeError):
+        adapter.close()
+    assert obj.is_valid(), "a running read keeps its lease"
+    store.in_flight = 0
+    obj.release()
+
+
+def test_a_closed_store_is_dropped_with_its_pins(store_and_adapter):
+    store, adapter = store_and_adapter
+    obj = _bind(adapter, _key(1))
+    store.closed = True
+    with patch.object(gpu_read_mod, "get_named_nixl_store", return_value=None):
+        assert not _lookup(adapter, [_key(2)]).test(0)
+    assert not obj.read_many(-1, [(obj, 0)]).succeeded()
+    obj.release()
+    assert store.pins[_key(1)] == 1, "nothing is unlocked on a closed store"
+    assert not adapter.report_status()["is_healthy"]
+
+
+def test_a_page_is_readable_until_its_last_lease_ends(store_and_adapter):
+    store, adapter = store_and_adapter
+    first, second = _bind(adapter, _key(1)), _bind(adapter, _key(1))
+    first.release()
+    assert second.read_many(-1, [(second, 0)]).succeeded()
+    second.release()
+    assert store.pins[_key(1)] == 0
+    assert adapter._pages == {}
+
+
+def test_two_readers_of_one_store_are_refused(store_and_adapter):
+    with pytest.raises(ValueError):
+        NixlStoreGpuReadL2Adapter(NixlStoreGpuReadL2AdapterConfig("s"))
+
+
+def test_a_missing_store_misses_and_reports_unhealthy():
+    with patch.object(gpu_read_mod, "get_named_nixl_store", return_value=None):
+        adapter = NixlStoreGpuReadL2Adapter(NixlStoreGpuReadL2AdapterConfig("x"))
+        try:
+            assert not _lookup(adapter, [_key(1)]).test(0)
+            status = adapter.report_status()
+            assert not status["is_healthy"] and status["error"]
+        finally:
+            adapter.close()
+
+
+def test_refused_staging_turns_gpu_reads_off_for_good():
+    store = _FakeStore()
+    store.objects = {_key(1): (10, SIZE)}
+    with (
+        patch.object(gpu_read_mod, "get_named_nixl_store", return_value=store),
+        patch(
+            "lmcache.v1.multiprocess.object_group_transfer.nic_dma.add_staging_listener",
+            side_effect=RuntimeError("no VRAM"),
+        ) as add,
+    ):
+        adapter = NixlStoreGpuReadL2Adapter(NixlStoreGpuReadL2AdapterConfig("y"))
+        try:
+            assert not _lookup(adapter, [_key(1)]).test(0)
+            assert not _lookup(adapter, [_key(1)]).test(0)
+            assert add.call_count == 1, "a refused store is not retried"
+            assert store.pins == {}
+            assert not adapter.report_status()["is_healthy"]
+        finally:
+            adapter.close()

@@ -11,8 +11,10 @@ DRAM L1. List this adapter before that one, so its lookup hits win.
 # Standard
 from collections import deque
 from collections.abc import Sequence
+from functools import partial
 from typing import Any, Optional, cast
 import threading
+import time
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -85,22 +87,65 @@ class NixlStoreGpuReadL2AdapterConfig(L2AdapterConfigBase):
         return (MemoryTags(MemorySegment.DRAM, MemoryResidency.SHADOW),)
 
 
+# Stores that a reader reads: two readers of one store would tag their
+# objects alike, and NIC DMA reads a source's objects through either one.
+_claimed_stores: set[str] = set()
+_claimed_stores_lock = threading.Lock()
+
+# How long close() waits for the store's running GPU reads.
+_CLOSE_WAIT_S = 10.0
+
+
+class _Lease:
+    """One bound pin: ended once the shadow frees the view, or by close()."""
+
+    __slots__ = ("key", "page", "store", "generation", "ended")
+
+    def __init__(
+        self, key: ObjectKey, page: int, store: NixlStoreL2Adapter, generation: int
+    ) -> None:
+        self.key = key
+        self.page = page
+        self.store = store
+        self.generation = generation
+        self.ended = False
+
+    def is_live(self) -> bool:
+        return not self.ended
+
+
 class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
     """Lends the named nixl_store's objects to the shadow L1.
 
     A lookup pins each hit in the store; a load binds the placeholder, and
     the pin becomes its lease, returned when the shadow frees the view. Keys
     a lookup pinned but no load bound are returned by ``submit_unlock``.
+    A store that closes is dropped with every pin taken from it; the next
+    lookup finds the store of that name again, if there is one.
     """
 
     def __init__(self, config: NixlStoreGpuReadL2AdapterConfig) -> None:
         super().__init__()
-        self._config = config
-        self._source = f"nixl_store:{config.store}"
-        self._store: NixlStoreL2Adapter | None = None
-        self._store_efd = create_event_notifier()
-        self._lookup_efd = create_event_notifier()
-        self._load_efd = create_event_notifier()
+        with _claimed_stores_lock:
+            if config.store in _claimed_stores:
+                raise ValueError(
+                    f"Two nixl_store_gpu_read adapters read the store {config.store!r}"
+                )
+            _claimed_stores.add(config.store)
+        try:
+            self._config = config
+            self._source = f"nixl_store:{config.store}"
+            self._store: NixlStoreL2Adapter | None = None
+            # Why GPU reads are off for good, if they are.
+            self._broken: str | None = None
+            self._warned_missing = False
+            self._store_efd = create_event_notifier()
+            self._lookup_efd = create_event_notifier()
+            self._load_efd = create_event_notifier()
+        except BaseException:
+            with _claimed_stores_lock:
+                _claimed_stores.discard(config.store)
+            raise
         self._lock = threading.Lock()
         self._next_task_id = 0
         self._store_results: dict[L2TaskId, L2StoreResult] = {}
@@ -110,9 +155,14 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
         self._reservations: dict[ObjectKey, deque[tuple[int, int]]] = {}
         # Per key, bound pins still awaiting the prefetch controller's unlock.
         self._bound_pending_unlock: dict[ObjectKey, int] = {}
-        # First storage page -> key, for reads of bound placeholders.
-        self._key_by_page: dict[int, ObjectKey] = {}
-        self._live_leases = 0
+        # First storage page -> [key, live leases on it], for reads of bound
+        # placeholders; a page leaves when its last lease ends.
+        self._pages: dict[int, list] = {}
+        # Bumped when the store is dropped: older leases' pages are gone.
+        self._generation = 0
+        self._leases: dict[int, _Lease] = {}
+        self._next_lease_id = 0
+        self._closed = False
 
     # -- event fds --------------------------------------------------------
 
@@ -147,11 +197,18 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
     def submit_lookup_and_lock_task(
         self, keys: list[ObjectKey], group_layout_descs: dict[int, MemoryLayoutDesc]
     ) -> L2TaskId:
-        """Pin each key the store holds; the result is ready at once."""
+        """Pin each key the store holds; the result is ready at once. With no
+        usable store every key misses, and the store's own DRAM path serves
+        them."""
         bitmap = Bitmap(len(keys))
-        store = self._resolve_store()
+        store = self._usable_store()
         found = store.pin_for_gpu_read(keys) if store is not None else []
+        unpin: list[ObjectKey] = []
         with self._lock:
+            if store is not None and store is not self._store:
+                # The store was dropped meanwhile: give its pins back.
+                unpin = [keys[i] for i, hit in enumerate(found) if hit is not None]
+                found = []
             for i, hit in enumerate(found):
                 if hit is None:
                     continue
@@ -159,6 +216,8 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
                 bitmap.set(i)
             task_id = self._new_task_id()
             self._lookup_results[task_id] = bitmap
+        if unpin and store is not None:
+            store.submit_unlock(unpin)
         self._lookup_efd.notify()
         return task_id
 
@@ -171,6 +230,7 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
         lease returns the pin."""
         unpin: list[ObjectKey] = []
         with self._lock:
+            store = self._store
             for key in keys:
                 pending = self._bound_pending_unlock.pop(key, 0)
                 if pending > 1:
@@ -183,8 +243,8 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
                     if not held:
                         del self._reservations[key]
                     unpin.append(key)
-        if unpin and self._store is not None:
-            self._store.submit_unlock(unpin)
+        if unpin and store is not None and not store.closed:
+            store.submit_unlock(unpin)
 
     # -- load: bind the shadow's placeholders ------------------------------
 
@@ -194,9 +254,10 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
         """Bind each placeholder to its key's stored object and pin."""
         bitmap = Bitmap(len(keys))
         with self._lock:
+            store = self._store
             for i, (key, obj) in enumerate(zip(keys, objects, strict=True)):
                 held = self._reservations.get(key)
-                if not held or obj.get_size() > held[0][1]:
+                if store is None or not held or obj.get_size() > held[0][1]:
                     continue
                 page, _ = held.popleft()
                 if not held:
@@ -204,14 +265,14 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
                 self._bound_pending_unlock[key] = (
                     self._bound_pending_unlock.get(key, 0) + 1
                 )
-                self._key_by_page[page] = key
-                self._live_leases += 1
-                ended: list[bool] = []
+                entry = self._pages.setdefault(page, [key, 0])
+                entry[1] += 1
+                lease = _Lease(key, page, store, self._generation)
+                lease_id = self._next_lease_id
+                self._next_lease_id += 1
+                self._leases[lease_id] = lease
                 cast(BorrowedMemoryObj, obj).bind(
-                    (
-                        lambda ended=ended: not ended,
-                        lambda key=key, ended=ended: self._end_lease(key, ended),
-                    ),
+                    (lease.is_live, partial(self._end_lease, lease_id)),
                     read_many=self.read_many,
                     address=page,
                     source=self._source,
@@ -237,14 +298,16 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
             region_id: The NIC DMA staging region.
             targets: ``(object, offset in the region)`` pairs this adapter bound.
         """
-        store = self._store
-        if store is None or not all(obj.is_valid() for obj, _ in targets):
-            return _FailedRead()
         with self._lock:
-            reads = [
-                (self._key_by_page[obj.meta.address], offset, obj.get_size())
-                for obj, offset in targets
-            ]
+            store = self._store
+            if store is None or store.closed:
+                return _FailedRead()
+            reads: list[tuple[ObjectKey, int, int]] = []
+            for obj, offset in targets:
+                entry = self._pages.get(obj.meta.address)
+                if entry is None or not obj.is_valid():
+                    return _FailedRead()
+                reads.append((entry[0], offset, obj.get_size()))
         read = store.gpu_read(region_id, reads)
         return read if read is not None else _FailedRead()
 
@@ -256,28 +319,56 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
 
     def report_status(self) -> dict[str, Any]:
         store = self._store
+        if self._broken is not None:
+            error: str | None = self._broken
+        elif store is None:
+            error = f"no nixl_store named {self._config.store!r}"
+        else:
+            error = store.gpu_read_error
+        with self._lock:
+            live_leases = len(self._leases)
         return {
-            "is_healthy": True,
+            "is_healthy": error is None,
+            "error": error,
             "type": "NixlStoreGpuReadL2Adapter",
             "store": self._config.store,
             "store_found": store is not None,
-            "live_leases": self._live_leases,
+            "live_leases": live_leases,
             "gpu_reads_ok": store.gpu_reads_ok if store else 0,
             "gpu_reads_failed": store.gpu_reads_failed if store else 0,
             "gpu_read_bytes": store.gpu_read_bytes if store else 0,
         }
 
     def close(self) -> None:
-        """Refuse while a placeholder holds a lease; then drop the pins."""
-        with self._lock:
-            if self._live_leases:
+        """Wait for the store's running GPU reads, then end every lease and
+        drop every pin.
+
+        Raises:
+            RuntimeError: A GPU read is still running after the wait; ending
+                its lease could let the store reuse the bytes under it.
+        """
+        if self._closed:
+            return
+        store = self._store
+        if store is not None and not store.closed:
+            deadline = time.monotonic() + _CLOSE_WAIT_S
+            while store.gpu_reads_in_flight() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            if store.gpu_reads_in_flight():
                 raise RuntimeError(
-                    "Cannot close NixlStoreGpuReadL2Adapter with live borrowed objects"
+                    "Cannot close NixlStoreGpuReadL2Adapter with GPU reads running"
                 )
+        with self._lock:
+            leases = [lease for lease in self._leases.values() if not lease.ended]
+            for lease in leases:
+                lease.ended = True
+            self._leases.clear()
+            self._pages.clear()
             unpin = [k for k, held in self._reservations.items() for _ in held]
             self._reservations.clear()
-        store = self._store
-        if store is not None:
+            self._bound_pending_unlock.clear()
+        if store is not None and not store.closed:
+            unpin.extend(lease.key for lease in leases if lease.store is store)
             if unpin:
                 store.submit_unlock(unpin)
             # First Party
@@ -286,35 +377,85 @@ class NixlStoreGpuReadL2Adapter(L2AdapterInterface):
             )
 
             remove_staging_listener(store)
+        with _claimed_stores_lock:
+            _claimed_stores.discard(self._config.store)
+        self._closed = True
         self._store_efd.close()
         self._lookup_efd.close()
         self._load_efd.close()
 
+    def _usable_store(self) -> NixlStoreL2Adapter | None:
+        """Return the store GPU reads can use now, finding it if needed."""
+        store = self._store
+        if store is not None and store.closed:
+            self._drop_store(store)
+            store = None
+        if store is None:
+            store = self._resolve_store()
+        if store is None or store.gpu_read_error is not None:
+            return None
+        return store
+
+    def _drop_store(self, store: NixlStoreL2Adapter) -> None:
+        """Forget a closed store and every pin taken from it."""
+        with self._lock:
+            if self._store is not store:
+                return
+            self._store = None
+            self._reservations.clear()
+            self._bound_pending_unlock.clear()
+            self._pages.clear()
+            self._generation += 1
+        logger.warning("nixl_store %r closed; GPU reads stop", self._config.store)
+
     def _resolve_store(self) -> NixlStoreL2Adapter | None:
         """Find the named store once it exists; it is created after this
         adapter, which is listed first."""
-        if self._store is None:
-            store = get_named_nixl_store(self._config.store)
-            if store is None:
-                return None
-            # First Party
-            from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
-                add_staging_listener,
-            )
+        if self._broken is not None:
+            return None
+        store = get_named_nixl_store(self._config.store)
+        if store is None:
+            if not self._warned_missing:
+                self._warned_missing = True
+                logger.warning(
+                    "No nixl_store named %r yet; nixl_store_gpu_read misses "
+                    "until there is one",
+                    self._config.store,
+                )
+            return None
+        # First Party
+        from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
+            add_staging_listener,
+        )
 
+        try:
             add_staging_listener(store)
-            self._store = store
-        return self._store
-
-    def _end_lease(self, key: ObjectKey, ended: list[bool]) -> None:
-        """Return a bound pin once the shadow frees the view; runs once."""
-        if ended:
-            return
-        ended.append(True)
+        except Exception as e:
+            self._broken = f"cannot register GPU staging with the store: {e}"
+            logger.exception(
+                "GPU reads from nixl_store %r are off; its DRAM path serves it",
+                self._config.store,
+            )
+            return None
         with self._lock:
-            self._live_leases -= 1
-        if self._store is not None:
-            self._store.submit_unlock([key])
+            self._store = store
+        return store
+
+    def _end_lease(self, lease_id: int) -> None:
+        """Return a bound pin once the shadow frees the view; runs once."""
+        with self._lock:
+            lease = self._leases.pop(lease_id, None)
+            if lease is None or lease.ended:
+                return
+            lease.ended = True
+            if lease.generation == self._generation:
+                entry = self._pages.get(lease.page)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        del self._pages[lease.page]
+        if not lease.store.closed:
+            lease.store.submit_unlock([lease.key])
 
     def _new_task_id(self) -> L2TaskId:
         task_id = self._next_task_id
