@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import asyncio
 import os
 import threading
+import time
 import uuid
 
 # Third Party
@@ -20,6 +21,12 @@ from nixl._api import (
     nixlBind,
 )
 import torch
+
+try:
+    # Third Party
+    from nixl._api import nixl_thread_sync_t as NixlThreadSync
+except ImportError:  # a NIXL without per-agent thread sync modes
+    NixlThreadSync = None
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -178,6 +185,7 @@ class NixlStorageAgent:
         backend_params: dict[str, str],
         pool_size: int,
         l1_memory_desc: L1MemoryDesc,
+        thread_safe: bool = False,
     ):
         """
         Initialize the NixlStorageAgent.
@@ -191,6 +199,8 @@ class NixlStorageAgent:
             pool_size: Number of storage descriptor slots to pre-allocate.
             l1_memory_desc: Descriptor of the L1 memory buffer to register with Nixl
                 for data transfers.
+            thread_safe: Make NIXL lock the agent, for callers on several
+                threads.
         """
         self.backend = backend
         self.pool_size = pool_size
@@ -203,7 +213,19 @@ class NixlStorageAgent:
         self.storage_paths: list[str] = []
 
         self.agent_name = "NixlAgent_" + str(uuid.uuid4())
-        nixl_conf = NixlAgentConfig(backends=[])
+        if thread_safe:
+            # With no listen thread NIXL takes no lock of its own; GPU reads
+            # call this agent from the NIC DMA threads beside the event loop.
+            if NixlThreadSync is None:
+                raise ValueError(
+                    "nixl_store_gpu_read needs a NIXL whose agent config takes "
+                    "sync_mode"
+                )
+            nixl_conf = NixlAgentConfig(
+                backends=[], sync_mode=NixlThreadSync.NIXL_THREAD_SYNC_STRICT
+            )
+        else:
+            nixl_conf = NixlAgentConfig(backends=[])
         self.nixl_agent = NixlAgent(self.agent_name, nixl_conf)
         self.nixl_agent.create_backend(backend, backend_params)
 
@@ -484,14 +506,22 @@ class NixlStorageAgent:
 
 # Named stores, so a reader that moves this store's bytes straight into GPU
 # memory (nixl_store_gpu_read) can find the adapter that wrote them.
-_named_stores: dict[str, "NixlStoreL2Adapter"] = {}
+_named_stores: dict[str, "NixlStoreL2Adapter | None"] = {}
 _named_stores_lock = threading.Lock()
 
 
 def get_named_nixl_store(name: str) -> "NixlStoreL2Adapter | None":
-    """Return the nixl_store adapter configured with ``name``, if any."""
+    """Return the open nixl_store adapter configured with ``name``, if any."""
     with _named_stores_lock:
-        return _named_stores.get(name)
+        store = _named_stores.get(name)
+    return None if store is None or store.closed else store
+
+
+# A GPU read still running after this long is logged. It is not failed: NIXL
+# could still write into staging that a failed read lets the caller reuse.
+_SLOW_GPU_READ_S = 30.0
+# How long close() waits for running GPU reads.
+_GPU_READ_CLOSE_WAIT_S = 10.0
 
 
 class _NixlGpuRead:
@@ -508,6 +538,8 @@ class _NixlGpuRead:
         self._handle = handle
         self._on_finished = on_finished
         self._state: str | None = None
+        self._posted_at = time.monotonic()
+        self._warned_slow = False
 
     def start(self) -> None:
         """Post the transfer; a transfer refused at once counts as finished."""
@@ -525,6 +557,13 @@ class _NixlGpuRead:
                 logger.exception("A NIXL storage -> GPU read failed")
                 state = "ERR"
             self._settle(state)
+            if self._state is None and not self._warned_slow:
+                elapsed = time.monotonic() - self._posted_at
+                if elapsed > _SLOW_GPU_READ_S:
+                    self._warned_slow = True
+                    logger.warning(
+                        "A NIXL storage -> GPU read has run for %.0f s", elapsed
+                    )
         return self._state is not None
 
     def succeeded(self) -> bool:
@@ -556,6 +595,28 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             l1_memory_desc: Descriptor of the L1 memory buffer to register with the
                 Nixl backend for DMA transfers.
         """
+        # Claim the name before building anything, so a duplicate leaks
+        # nothing; get_named_nixl_store() skips it until __init__ finishes.
+        if config.name:
+            with _named_stores_lock:
+                if config.name in _named_stores:
+                    raise ValueError(
+                        f"Two nixl_store adapters are named {config.name!r}"
+                    )
+                _named_stores[config.name] = None
+        try:
+            self._init(config, l1_memory_desc)
+        except BaseException:
+            if config.name:
+                with _named_stores_lock:
+                    del _named_stores[config.name]
+            raise
+        if config.name:
+            with _named_stores_lock:
+                _named_stores[config.name] = self
+
+    def _init(self, config: NixlStoreL2AdapterConfig, l1_memory_desc: L1MemoryDesc):
+        """Build the agent, the event loop and the state; see __init__."""
         # Initialize Nixl agent first so we know the actual page count the
         # backend allocated; we then forward the byte capacity to the base
         # class so ``get_usage()`` / ``supports_global_eviction`` reflect the real
@@ -566,6 +627,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             backend_params=config.backend_params,
             pool_size=config.pool_size,
             l1_memory_desc=l1_memory_desc,
+            thread_safe=bool(config.name),
         )
         max_capacity_bytes = (
             self.nixl_agent.pool.total_objs * l1_memory_desc.align_bytes
@@ -600,13 +662,11 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         self.gpu_reads_ok = 0
         self.gpu_reads_failed = 0
         self.gpu_read_bytes = 0
-        if config.name:
-            with _named_stores_lock:
-                if config.name in _named_stores:
-                    raise ValueError(
-                        f"Two nixl_store adapters are named {config.name!r}"
-                    )
-                _named_stores[config.name] = self
+        # Set once a staging buffer could not be registered: GPU reads stay
+        # off, and the store's ordinary DRAM path serves its keys.
+        self.gpu_read_error: str | None = None
+        # Set by close(); a reader drops a closed store.
+        self.closed = False
 
     # --------------------
     # Event Fd Interface
@@ -692,7 +752,12 @@ class NixlStoreL2Adapter(L2AdapterInterface):
                         obj.decrease_pin_count()
 
         # Schedule the unlock operation in the event loop thread
-        self._loop.call_soon_threadsafe(_unlock_keys, keys)
+        try:
+            self._loop.call_soon_threadsafe(_unlock_keys, keys)
+        except RuntimeError:
+            # The loop is closed: the store and its pins are gone.
+            if not self.closed:
+                raise
 
     #####################
     # Load Interface
@@ -726,11 +791,20 @@ class NixlStoreL2Adapter(L2AdapterInterface):
     #####################
 
     def on_staging_registered(self, region_id: int, buffer: torch.Tensor) -> None:
-        """Register a GPU staging buffer with this agent for direct reads."""
+        """Register a GPU staging buffer with this agent for direct reads.
+
+        Raises:
+            Exception: NIXL refused the registration. GPU reads stay off for
+                good, see ``gpu_read_error``.
+        """
         dev = buffer.device.index or 0
-        descs = self.nixl_agent.nixl_agent.register_memory(
-            [(buffer.data_ptr(), buffer.numel(), dev, "")], mem_type="VRAM"
-        )
+        try:
+            descs = self.nixl_agent.nixl_agent.register_memory(
+                [(buffer.data_ptr(), buffer.numel(), dev, "")], mem_type="VRAM"
+            )
+        except Exception as e:
+            self.gpu_read_error = f"cannot register GPU staging with NIXL: {e}"
+            raise
         with self._lock:
             self._vram_regions[region_id] = (
                 descs,
@@ -745,6 +819,45 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             region = self._vram_regions.pop(region_id, None)
         if region is not None:
             self.nixl_agent.nixl_agent.deregister_memory(region[0])
+
+    def gpu_reads_in_flight(self) -> int:
+        """Return how many GPU reads were posted and have not finished."""
+        with self._lock:
+            return self._gpu_reads_in_flight
+
+    def _stop_gpu_reads(self) -> None:
+        """Refuse new GPU reads, wait for running ones, and deregister the
+        staging; a read still running after the wait keeps its registration."""
+        # First Party
+        from lmcache.v1.multiprocess.object_group_transfer.nic_dma import (
+            remove_staging_listener,
+        )
+
+        with self._lock:
+            self.closed = True
+        remove_staging_listener(self)
+        deadline = time.monotonic() + _GPU_READ_CLOSE_WAIT_S
+        while True:
+            with self._lock:
+                in_flight = self._gpu_reads_in_flight
+            if not in_flight or time.monotonic() >= deadline:
+                break
+            time.sleep(0.01)
+        if in_flight:
+            logger.error(
+                "Closing nixl_store %r with %d GPU reads still running; their "
+                "staging stays registered",
+                self._config.name,
+                in_flight,
+            )
+            return
+        with self._lock:
+            regions, self._vram_regions = self._vram_regions, {}
+        for descs, *_ in regions.values():
+            try:
+                self.nixl_agent.nixl_agent.deregister_memory(descs)
+            except Exception:
+                logger.exception("Cannot deregister GPU staging from NIXL")
 
     def pin_for_gpu_read(self, keys: list[ObjectKey]) -> list[tuple[int, int] | None]:
         """Pin each stored key against eviction for a later :meth:`gpu_read`.
@@ -781,6 +894,8 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         local: list[tuple[int, int, int]] = []
         remote: list[tuple[int, int, int]] = []
         with self._lock:
+            if self.closed or self.gpu_read_error is not None:
+                return None
             region = self._vram_regions.get(region_id)
             if region is None:
                 return None
@@ -830,6 +945,7 @@ class NixlStoreL2Adapter(L2AdapterInterface):
             with _named_stores_lock:
                 if _named_stores.get(self._config.name) is self:
                     del _named_stores[self._config.name]
+            self._stop_gpu_reads()
 
         # Stop the event loop and wait for the thread to finish
         async def _stop_tasks():

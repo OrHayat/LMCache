@@ -8,7 +8,7 @@ Tests only use public methods and do not access private fields.
 
 # Standard
 from pathlib import Path
-from unittest.mock import call, patch
+from unittest.mock import MagicMock, call, patch
 import asyncio
 import errno
 import os
@@ -1618,3 +1618,71 @@ class TestEvictionInterface:
         adpt.delete([key])
 
         assert listener.deleted == []
+
+
+# =============================================================================
+# Named stores (nixl_store_gpu_read)
+# =============================================================================
+
+
+def _named_store(name: str):
+    """A named store over a mock NIXL agent, and the mock."""
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import nixl_store_l2_adapter as mod
+
+    agent = MagicMock()
+    agent.pool.total_objs = 4
+    buffer = torch.empty(PAGE_SIZE * 4, dtype=torch.uint8)
+    config = NixlStoreL2AdapterConfig(
+        backend="OBJ", backend_params={}, pool_size=4, name=name
+    )
+    with patch.object(mod, "NixlStorageAgent", return_value=agent) as build:
+        adapter = NixlStoreL2Adapter(
+            config,
+            L1MemoryDesc(
+                ptr=buffer.data_ptr(), size=buffer.numel(), align_bytes=PAGE_SIZE
+            ),
+        )
+    assert build.call_args.kwargs["thread_safe"], "a named store's agent locks"
+    return adapter, agent
+
+
+def test_a_duplicate_store_name_is_refused_before_building() -> None:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import nixl_store_l2_adapter as mod
+
+    adapter, _ = _named_store("dup")
+    try:
+        config = NixlStoreL2AdapterConfig(
+            backend="OBJ", backend_params={}, pool_size=4, name="dup"
+        )
+        with (
+            patch.object(mod, "NixlStorageAgent") as build,
+            pytest.raises(ValueError),
+        ):
+            NixlStoreL2Adapter(config, MagicMock())
+        build.assert_not_called()
+    finally:
+        adapter.close()
+    assert mod.get_named_nixl_store("dup") is None
+
+
+def test_close_deregisters_gpu_staging_once_reads_stopped() -> None:
+    adapter, agent = _named_store("regs")
+    adapter._vram_regions = {-1: ("descs", 0, 0, 0)}
+    adapter.close()
+    assert adapter.closed
+    agent.nixl_agent.deregister_memory.assert_called_once_with("descs")
+    assert adapter.gpu_read(-1, []) is None
+
+
+def test_close_keeps_gpu_staging_of_a_running_read() -> None:
+    # First Party
+    from lmcache.v1.distributed.l2_adapters import nixl_store_l2_adapter as mod
+
+    adapter, agent = _named_store("busy")
+    adapter._vram_regions = {-1: ("descs", 0, 0, 0)}
+    adapter._gpu_reads_in_flight = 1
+    with patch.object(mod, "_GPU_READ_CLOSE_WAIT_S", 0.0):
+        adapter.close()
+    agent.nixl_agent.deregister_memory.assert_not_called()
