@@ -5,7 +5,7 @@ from __future__ import annotations
 
 # Standard
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 import asyncio
 import os
 import threading
@@ -19,6 +19,7 @@ from nixl._api import nixl_xfer_handle as NixlXferHandle
 from nixl._api import (
     nixlBind,
 )
+import torch
 
 # First Party
 from lmcache.lmcache_native import Bitmap
@@ -481,6 +482,65 @@ class NixlStorageAgent:
             _remove_storage_files(fds, paths)
 
 
+# Named stores, so a reader that moves this store's bytes straight into GPU
+# memory (nixl_store_gpu_read) can find the adapter that wrote them.
+_named_stores: dict[str, "NixlStoreL2Adapter"] = {}
+_named_stores_lock = threading.Lock()
+
+
+def get_named_nixl_store(name: str) -> "NixlStoreL2Adapter | None":
+    """Return the nixl_store adapter configured with ``name``, if any."""
+    with _named_stores_lock:
+        return _named_stores.get(name)
+
+
+class _NixlGpuRead:
+    """One storage -> GPU NIXL transfer, polled by the caller; see
+    :class:`~lmcache.v1.memory_management.PendingRead`."""
+
+    def __init__(
+        self,
+        agent: NixlAgent,
+        handle: NixlXferHandle,
+        on_finished: Callable[[bool], None],
+    ) -> None:
+        self._agent = agent
+        self._handle = handle
+        self._on_finished = on_finished
+        self._state: str | None = None
+
+    def start(self) -> None:
+        """Post the transfer; a transfer refused at once counts as finished."""
+        try:
+            self._settle(self._agent.transfer(self._handle))
+        except Exception:
+            logger.exception("Cannot post a NIXL storage -> GPU read")
+            self._settle("ERR")
+
+    def is_finished(self) -> bool:
+        if self._state is None:
+            try:
+                state = self._agent.check_xfer_state(self._handle)
+            except Exception:
+                logger.exception("A NIXL storage -> GPU read failed")
+                state = "ERR"
+            self._settle(state)
+        return self._state is not None
+
+    def succeeded(self) -> bool:
+        return self._state == "DONE"
+
+    def _settle(self, state: str) -> None:
+        if state not in ("DONE", "ERR") or self._state is not None:
+            return
+        self._state = state
+        try:
+            self._agent.release_xfer_handle(self._handle)
+        except Exception:
+            logger.exception("Cannot release a NIXL transfer handle")
+        self._on_finished(state == "DONE")
+
+
 class NixlStoreL2Adapter(L2AdapterInterface):
     """
     A Nixl-based L2 adapter
@@ -532,6 +592,21 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         self._loop = asyncio.new_event_loop()
         self._loop_thread = threading.Thread(target=self._run_event_loop, daemon=True)
         self._loop_thread.start()
+
+        # Storage -> GPU reads (nixl_store_gpu_read): GPU staging registered
+        # with this agent, keyed by staging region id.
+        self._vram_regions: dict[int, tuple[object, int, int, int]] = {}
+        self._gpu_reads_in_flight = 0
+        self.gpu_reads_ok = 0
+        self.gpu_reads_failed = 0
+        self.gpu_read_bytes = 0
+        if config.name:
+            with _named_stores_lock:
+                if config.name in _named_stores:
+                    raise ValueError(
+                        f"Two nixl_store adapters are named {config.name!r}"
+                    )
+                _named_stores[config.name] = self
 
     # --------------------
     # Event Fd Interface
@@ -646,8 +721,115 @@ class NixlStoreL2Adapter(L2AdapterInterface):
         """Return the memory tags of this adapter's NIXL backend."""
         return nixl_backend_memory_tags(self._config.backend, self._config.shared)
 
+    #####################
+    # Storage -> GPU reads
+    #####################
+
+    def on_staging_registered(self, region_id: int, buffer: torch.Tensor) -> None:
+        """Register a GPU staging buffer with this agent for direct reads."""
+        dev = buffer.device.index or 0
+        descs = self.nixl_agent.nixl_agent.register_memory(
+            [(buffer.data_ptr(), buffer.numel(), dev, "")], mem_type="VRAM"
+        )
+        with self._lock:
+            self._vram_regions[region_id] = (
+                descs,
+                buffer.data_ptr(),
+                buffer.numel(),
+                dev,
+            )
+
+    def on_staging_deregistered(self, region_id: int) -> None:
+        """Drop a GPU staging buffer; no read into it is running."""
+        with self._lock:
+            region = self._vram_regions.pop(region_id, None)
+        if region is not None:
+            self.nixl_agent.nixl_agent.deregister_memory(region[0])
+
+    def pin_for_gpu_read(self, keys: list[ObjectKey]) -> list[tuple[int, int] | None]:
+        """Pin each stored key against eviction for a later :meth:`gpu_read`.
+
+        Returns:
+            Per key, ``(first storage page, stored bytes)``, or None if the
+            key is not (yet) stored. Release a pin with :meth:`submit_unlock`.
+        """
+        found: list[tuple[int, int] | None] = []
+        with self._lock:
+            for key in keys:
+                obj = self._memory_objects.get(key)
+                if obj is None:
+                    found.append(None)
+                    continue
+                obj.increase_pin_count()
+                found.append((obj.page_indices[0], obj.size))
+        return found
+
+    def gpu_read(
+        self, region_id: int, reads: list[tuple[ObjectKey, int, int]]
+    ) -> _NixlGpuRead | None:
+        """Read pinned keys straight into a registered GPU staging region.
+
+        Args:
+            region_id: A staging region announced to :meth:`on_staging_registered`.
+            reads: ``(key, offset in the region, bytes)``; bytes may stop short
+                of the stored, page-padded size.
+
+        Returns:
+            The posted read, or None if the region or a key is unknown.
+        """
+        page = self.nixl_agent.l1_align_bytes
+        local: list[tuple[int, int, int]] = []
+        remote: list[tuple[int, int, int]] = []
+        with self._lock:
+            region = self._vram_regions.get(region_id)
+            if region is None:
+                return None
+            _, base, size, dev = region
+            for key, offset, nbytes in reads:
+                obj = self._memory_objects.get(key)
+                if obj is None or nbytes > obj.size or offset + nbytes > size:
+                    return None
+                for i, slot in enumerate(obj.page_indices):
+                    done = i * page
+                    if done >= nbytes:
+                        break
+                    length = min(page, nbytes - done)
+                    local.append((base + offset + done, length, dev))
+                    remote.append((0, length, slot))
+            self._gpu_reads_in_flight += 1
+        agent = self.nixl_agent.nixl_agent
+        total = sum(length for _, length, _ in local)
+
+        def finished(ok: bool) -> None:
+            with self._lock:
+                self._gpu_reads_in_flight -= 1
+                if ok:
+                    self.gpu_reads_ok += 1
+                    self.gpu_read_bytes += total
+                else:
+                    self.gpu_reads_failed += 1
+
+        try:
+            handle = agent.initialize_xfer(
+                "READ",
+                agent.get_xfer_descs(local, mem_type="VRAM"),
+                agent.get_xfer_descs(remote, mem_type="OBJ"),
+                self.nixl_agent.agent_name,
+            )
+        except Exception:
+            logger.exception("Cannot prepare a NIXL storage -> GPU read")
+            finished(False)
+            return None
+        read = _NixlGpuRead(agent, handle, finished)
+        read.start()
+        return read
+
     def close(self) -> None:
         """Close the adapter and release its event-loop and NIXL resources."""
+        if self._config.name:
+            with _named_stores_lock:
+                if _named_stores.get(self._config.name) is self:
+                    del _named_stores[self._config.name]
 
         # Stop the event loop and wait for the thread to finish
         async def _stop_tasks():
@@ -1052,7 +1234,13 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
         backend: str,
         backend_params: dict[str, str],
         pool_size: int,
+        name: str = "",
     ):
+        if name and backend in _FILE_BACKENDS:
+            raise ValueError(
+                "name (for nixl_store_gpu_read) needs an object backend, "
+                "got %r" % backend
+            )
         if backend in _FILE_BACKENDS:
             if "file_path" not in backend_params:
                 raise ValueError(
@@ -1069,6 +1257,7 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
         self.backend = backend
         self.backend_params = backend_params
         self.pool_size = pool_size
+        self.name = name
 
     def requires_single_l1_memory_region(self) -> bool:
         """Return whether the adapter registers a single L1 memory region."""
@@ -1090,10 +1279,15 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
         if not isinstance(pool_size, int) or pool_size <= 0:
             raise ValueError("pool_size must be a positive integer")
 
+        name = d.get("name", "")
+        if not isinstance(name, str):
+            raise ValueError("name must be a string")
+
         return cls(
             backend=backend,
             backend_params=backend_params,
             pool_size=pool_size,
+            name=name,
         )
 
     @classmethod
@@ -1112,7 +1306,10 @@ class NixlStoreL2AdapterConfig(L2AdapterConfigBase):
             "page size if not set).\n"
             "- pool_size (int): number of storage "
             "descriptors to pre-allocate (required, "
-            ">0)" % (_VALID_NIXL_BACKENDS,)
+            ">0)\n"
+            "- name (str): optional; lets a nixl_store_gpu_read adapter "
+            "read this store's objects straight into GPU memory (object "
+            "backends only)" % (_VALID_NIXL_BACKENDS,)
         )
 
 
