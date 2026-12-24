@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Sequence
+from collections import deque
 import threading
 import time
 
@@ -22,12 +23,16 @@ from lmcache.v1.common.token_codec import unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.common.utils import LayoutHints, _lmcache_nvtx_annotate
 from lmcache.v1.distributed.api import (
+    GroupedObjectKeys,
     L1ManagerId,
     MemoryLayoutDesc,
     ObjectKey,
+    PrefetchHandle,
+    PrefetchLockMode,
+    PrefetchTaskSpec,
     ShardReplicationDesc,
 )
-from lmcache.v1.memory_management import MemoryObj
+from lmcache.v1.memory_management import BorrowedMemoryObj, MemoryObj
 from lmcache.v1.mp_observability.event import Event, EventType, next_transfer_key
 from lmcache.v1.mp_observability.event_bus import EventBus
 from lmcache.v1.multiprocess.deferred import Deferred
@@ -79,6 +84,12 @@ from lmcache.v1.transport.errors import InvalidRequestError
 import lmcache.lmcache_native as lmcache_native
 
 logger = init_logger(__name__)
+
+# Borrowed objects whose source starts with this were read from a storage
+# adapter (nixl_store_gpu_read) and are worth loading into a DRAM L1.
+_STORAGE_SOURCE_PREFIX = "nixl_store:"
+# Background DRAM L1 loads tracked at once; older ones are abandoned.
+_MAX_PROMOTIONS = 256
 
 # How often closing a cache context logs while retrieve handlers still run.
 _CLOSE_WAIT_LOG_S = 30.0
@@ -456,6 +467,10 @@ class LMCacheDrivenTransferModule(
     def __init__(self, ctx: MPCacheServerContext, fd_socket_path: str = "") -> None:
         self._ctx = ctx
         self._cache_contexts: dict[int, ContextEntry] = {}
+        # Background loads into a DRAM L1 of objects a retrieve read straight
+        # from storage into GPU memory; see _promote_to_l1.
+        self._promotions: deque[PrefetchHandle] = deque()
+        self._promotions_lock = threading.Lock()
         # Guards all reads/writes of _cache_contexts. The reaper mutates it
         # outside the request handlers, so register/unregister/store/retrieve and
         # report_status all serialize through this lock. Held only for dict
@@ -1629,6 +1644,7 @@ class LMCacheDrivenTransferModule(
             else:
                 read_completion = {k: read_owners[k] for k in retained_keys}
             total_bytes = 0
+            promote: list[tuple[ObjectKey, BorrowedMemoryObj]] = []
             handler_outcome = DMAFlushResult.OK
             try:
                 for obj_group_id in range(num_object_groups):
@@ -1648,6 +1664,12 @@ class LMCacheDrivenTransferModule(
                         break
 
                     total_bytes += sum(mo.get_size() for mo in window_objs)
+                    promote.extend(
+                        (k, mo)
+                        for k, mo in zip(in_window_keys, window_objs, strict=True)
+                        if isinstance(mo, BorrowedMemoryObj)
+                        and mo.source.startswith(_STORAGE_SOURCE_PREFIX)
+                    )
                     # None-pad the skipped prefix so block-id slicing is unchanged.
                     memory_objs: list[MemoryObj | None] = [None] * skip + window_objs
                     cache_context.transfer_object_group(
@@ -1730,9 +1752,52 @@ class LMCacheDrivenTransferModule(
                     # A context that raised will not report.
                     logger.exception("Cannot flush the retrieve's DMA contexts")
                     completion.finish(DMAFlushResult.FAILED)
+                if promote and handler_outcome is DMAFlushResult.OK:
+                    self._promote_to_l1(promote)
         if not completion.response.query() and dma_contexts.requests_may_overlap():
             completion.response.allow_overlap()
         return completion.response
+
+    def _promote_to_l1(self, objs: list[tuple[ObjectKey, BorrowedMemoryObj]]) -> None:
+        """Load objects read straight from storage into a DRAM L1 too.
+
+        A no-lock prefetch skips adapters tied to a shadow L1, so the store
+        adapter loads them into its DRAM L1 off the retrieve's path; the next
+        hit is served from DRAM. Finished prefetches are dropped here; at
+        most ``_MAX_PROMOTIONS`` stay tracked.
+        """
+        # Keyed by group and layout fields: a MemoryLayoutDesc is not hashable.
+        groups: dict[tuple[int, tuple, object], list[ObjectKey]] = {}
+        for key, obj in objs:
+            group_key = (key.object_group_id, tuple(obj.meta.shape), obj.meta.dtype)
+            groups.setdefault(group_key, []).append(key)
+        sm = self._ctx.storage_manager
+        try:
+            handle = sm.submit_prefetch_task(
+                PrefetchTaskSpec(
+                    key_groups=[
+                        GroupedObjectKeys(
+                            keys, group, MemoryLayoutDesc([torch.Size(shape)], [dtype])
+                        )
+                        for (group, shape, dtype), keys in groups.items()
+                    ],
+                    fetching_policy="full",
+                    lock_mode=PrefetchLockMode.NO_LOCK,
+                )
+            )
+        except Exception:
+            logger.exception("Cannot queue the DRAM L1 load of storage reads")
+            return
+        with self._promotions_lock:
+            self._promotions.append(handle)
+            pending: deque[PrefetchHandle] = deque()
+            while self._promotions:
+                h = self._promotions.popleft()
+                if sm.query_prefetch_status(h) is None:
+                    pending.append(h)
+            while len(pending) > _MAX_PROMOTIONS:
+                sm.abandon_prefetch_task(pending.popleft())
+            self._promotions = pending
 
     def _publish_token_bindings(
         self,
